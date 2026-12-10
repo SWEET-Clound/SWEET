@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -7,11 +8,163 @@ import pytest
 from memory_system.client import MemoryClient
 from memory_system.models import (
     BackgroundConsolidationConfirmation,
+    BackgroundConsolidationDraftEdit,
     EventRequest,
     EventSource,
     MemoryCandidate,
     MemoryLayer,
 )
+from memory_system.replay import (
+    DeletionReplayError,
+    DeletionReplayRecord,
+    _replay_http,
+    load_deletion_replay,
+    replay_deletions,
+)
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"statement": "synthetic-content"}, "invalid_record"),
+        ({"command": {"action": "forget", "memory_ids": ["b" * 32], "content": "hidden"}}, "invalid_record"),
+        ({"command": {"action": "do_not_remember", "event_ids": ["a" * 32]}}, "conflicting_idempotency_key"),
+    ],
+)
+def test_deletion_replay_preflights_entire_file(tmp_path, change, error) -> None:
+    record = {
+        "idempotency_key": "original-key",
+        "command": {"action": "forget", "memory_ids": ["b" * 32]},
+    }
+    path = tmp_path / "journal.jsonl"
+    path.write_text("\n".join(json.dumps(row) for row in (record, {**record, **change})), encoding="utf-8")
+    with pytest.raises(DeletionReplayError) as failure:
+        load_deletion_replay(path)
+    assert (failure.value.line, failure.value.code) == (2, error)
+
+
+@pytest.mark.asyncio
+async def test_deletion_replay_stops_when_worker_reports_failure(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "journal.jsonl"
+    rows = [
+        {
+            "idempotency_key": key,
+            "command": {"action": "forget", "memory_ids": [memory_id]},
+        }
+        for key, memory_id in (("first", "a" * 32), ("second", "b" * 32))
+    ]
+    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    job = "00000000-0000-0000-0000-000000000001"
+    states = iter(("processing", "failed"))
+    calls = []
+    async def no_wait(_):
+        pass
+
+    monkeypatch.setattr("memory_system.replay.sleep", no_wait)
+
+    def handle(request) -> httpx.Response:
+        calls.append(request.method)
+        if request.method == "POST":
+            assert request.headers["Idempotency-Key"] == "first"
+            return httpx.Response(202, json={
+                "command_id": job, "status": "deletion_pending", "affected_memory_ids": [], "deletion_job_id": job,
+            })
+        assert request.url.path == f"/v1/memory/deletions/{job}"
+        return httpx.Response(200, json={
+            "job_id": job, "status": next(states), "attempts": 1, "error_code": None,
+            "created_at": "2026-11-22T00:00:00Z", "completed_at": None,
+        })
+
+    async with httpx.AsyncClient(base_url="https://restore.test", transport=httpx.MockTransport(handle)) as http:
+        with pytest.raises(DeletionReplayError) as failure:
+            await replay_deletions(http, load_deletion_replay(path), wait_seconds=5)
+    assert (failure.value.line, failure.value.code) == (1, "deletion_not_completed")
+    assert calls == ["POST", "GET", "GET"]
+
+
+@pytest.mark.asyncio
+async def test_deletion_replay_sends_plaintext_loopback_request_directly(monkeypatch) -> None:
+    origin_requests = []
+    proxy_requests = []
+
+    async def respond(reader, writer, requests, status, body):
+        try:
+            request = await reader.readuntil(b"\r\n\r\n")
+            requests.append(request)
+            writer.write(
+                f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                + body
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def origin(reader, writer):
+        await respond(reader, writer, origin_requests, "200 OK", json.dumps({
+            "command_id": "synthetic", "status": "completed", "affected_memory_ids": [],
+        }).encode())
+
+    async def proxy(reader, writer):
+        await respond(reader, writer, proxy_requests, "403 Forbidden", b"")
+
+    async with (
+        await asyncio.start_server(origin, "127.0.0.1", 0) as origin_server,
+        await asyncio.start_server(proxy, "127.0.0.1", 0) as proxy_server,
+    ):
+        origin_port = origin_server.sockets[0].getsockname()[1]
+        proxy_port = proxy_server.sockets[0].getsockname()[1]
+        monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{proxy_port}")
+        monkeypatch.setenv("no_proxy", "")
+        record = DeletionReplayRecord.model_validate({
+            "idempotency_key": "synthetic-key",
+            "command": {"action": "forget", "memory_ids": ["a" * 32]},
+        })
+
+        assert await _replay_http(
+            httpx.URL(f"http://127.0.0.1:{origin_port}"), "synthetic-token", [(1, record)], 5,
+        ) == 1
+
+    assert proxy_requests == []
+    request, = origin_requests
+    assert request.startswith(b"POST /v1/memory/commands HTTP/1.1\r\n")
+    assert b"authorization: bearer synthetic-token\r\n" in request.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow_method", ["POST", "GET"])
+async def test_deletion_replay_cancels_current_response_and_stops_at_deadline(slow_method) -> None:
+    class SlowStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b"{"
+            await asyncio.sleep(1)
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = SlowStream()
+    calls = []
+    job = "00000000-0000-0000-0000-000000000001"
+    records = [(line, DeletionReplayRecord.model_validate({
+        "idempotency_key": f"key-{line}", "command": {"action": "forget", "memory_ids": [job]},
+    })) for line in (1, 2)]
+
+    def handle(request):
+        calls.append(request.method)
+        if request.method == slow_method:
+            return httpx.Response(200, stream=stream)
+        return httpx.Response(202, json={
+            "command_id": job, "status": "deletion_pending", "affected_memory_ids": [], "deletion_job_id": job,
+        })
+
+    async with httpx.AsyncClient(base_url="https://restore.test", transport=httpx.MockTransport(handle)) as http:
+        with pytest.raises(DeletionReplayError) as failure:
+            await replay_deletions(http, records, wait_seconds=0.02)
+    assert (failure.value.line, failure.value.code) == (1, "deletion_timeout")
+    assert stream.closed
+    assert calls == (["POST"] if slow_method == "POST" else ["POST", "GET"])
 
 
 def test_client_background_consolidation_review() -> None:
@@ -44,6 +197,11 @@ def test_client_background_consolidation_review() -> None:
             return httpx.Response(200, json={
                 "command_id": confirmation_id, "status": "completed", "affected_memory_ids": [],
             })
+        elif request.method == "PATCH":
+            assert json.loads(request.content) == edit.model_dump(mode="json")
+            return httpx.Response(200, json={
+                **edit.draft.model_dump(mode="json"), "statement": edit.statement,
+            })
         return httpx.Response(204)
 
     with httpx.Client(base_url="http://test", transport=httpx.MockTransport(handle)) as http:
@@ -56,8 +214,13 @@ def test_client_background_consolidation_review() -> None:
         )
         assert page.next_cursor is None
         assert client.confirm_background_consolidation(batch.source_digest, confirmation, "confirm").status == "completed"
+        edit = BackgroundConsolidationDraftEdit(
+            ordinal=0, draft=batch.drafts[0], statement="交付前先核对计划和来源"
+        )
+        assert client.edit_background_consolidation_draft(digest, edit).statement == edit.statement
         client.dismiss_background_consolidation_drafts(batch.source_digest)
     assert calls == [("PUT", path), ("GET", path), ("POST", f"{path}/{digest}/confirm"),
+                     ("PATCH", f"{path}/{digest}"),
                      ("DELETE", f"{path}/{digest}")]
 
 
@@ -124,11 +287,12 @@ def test_client_reads_candidate_decision_and_submits_review() -> None:
 
 def test_client_preserves_idempotency_key_and_surfaces_conflict() -> None:
     event = EventRequest(
-        thread_id="thread", source=EventSource.USER, content="hello", occurred_at=datetime.now(UTC)
+        thread_id="thread", source=EventSource.USER, content="hello", occurred_at=datetime.now(UTC),
+        prohibit_memory=True,
     )
 
     def handle(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/v1/memory/events"
+        assert request.url.path == "/v1/memory/events:prohibited"
         assert request.headers["Idempotency-Key"] == "stable-key"
         assert json.loads(request.content) == event.model_dump(mode="json")
         return httpx.Response(409, json={"code": "idempotency_conflict"})
@@ -139,6 +303,27 @@ def test_client_preserves_idempotency_key_and_surfaces_conflict() -> None:
     ):
         MemoryClient(http).record_event(event, "stable-key")
     assert exc.value.response.status_code == 409
+
+
+@pytest.mark.parametrize("status", [404, 307])
+def test_prohibited_event_never_falls_back_to_ordinary_endpoint(status: int) -> None:
+    event = EventRequest(
+        thread_id="thread", source=EventSource.USER, content="synthetic", occurred_at=datetime.now(UTC),
+        prohibit_memory=True,
+    )
+    requests = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        return httpx.Response(status, headers={"Location": "/v1/memory/events"} if status == 307 else None)
+
+    with (
+        httpx.Client(base_url="http://test", transport=httpx.MockTransport(handle), follow_redirects=True) as http,
+        pytest.raises(httpx.HTTPStatusError) as exc,
+    ):
+        MemoryClient(http).record_event(event, "protected")
+    assert exc.value.response.status_code == status
+    assert requests == ["/v1/memory/events:prohibited"]
 
 
 def test_client_streams_export_across_pages() -> None:

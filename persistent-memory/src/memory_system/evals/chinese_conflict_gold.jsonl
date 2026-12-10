@@ -1,0 +1,8 @@
+{"id":"weekday-theme","statements":["工作日默认使用深色主题。","工作日默认使用浅色主题。"],"expected":"contradictory"}
+{"id":"overlapping-notifications","statements":["每天上午九点关闭应用通知。","每天上午九点保持应用通知开启。"],"expected":"contradictory"}
+{"id":"paraphrased-theme","statements":["应用默认使用深色主题。","应用默认启用深色模式。"],"expected":"equivalent"}
+{"id":"clock-notation","statements":["例行备份每天十九点开始。","例行备份每天晚上七点开始。"],"expected":"equivalent"}
+{"id":"poster-media","statements":["印刷版海报使用青色。","屏幕版海报使用橙色。"],"expected":"compatible"}
+{"id":"weekday-versus-weekend","statements":["工作日八点开始备份。","周末九点开始备份。"],"expected":"compatible"}
+{"id":"unspecified-feedback","statements":["项目交付时间按甲方反馈执行。","项目交付时间是周五下午。"],"expected":"uncertain"}
+{"id":"unspecified-prior-time","statements":["这次维护按上次的时间开始。","这次维护星期四上午十点开始。"],"expected":"uncertain"}

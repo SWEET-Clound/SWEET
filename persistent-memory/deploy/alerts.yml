@@ -1,6 +1,13 @@
 groups:
   - name: persistent-memory
     rules:
+      - alert: MemoryWriteQuotaPressure
+        expr: sum by (job, operation) (increase(memory_write_quota_pressure_total[5m])) >= 3
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Memory writes repeatedly approached a per-scope quota
       - alert: MemoryWriteBurst
         expr: sum by (job, operation) (increase(memory_rate_limited_writes_total[5m])) >= 20
         for: 2m
@@ -24,3 +31,153 @@ groups:
           severity: warning
         annotations:
           summary: Memory recall frequently falls back to contextual candidates
+      - alert: MemoryExactSubjectCrossTopic
+        expr: |
+          (
+            sum by (job, purpose) (
+              increase(memory_exact_subject_recalls_total{outcome="cross_topic"}[15m])
+            )
+            /
+            sum by (job, purpose) (increase(memory_exact_subject_recalls_total[15m]))
+          ) > 0.25
+          and on (job, purpose)
+          sum by (job, purpose) (increase(memory_exact_subject_recalls_total[15m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Exact-subject recall frequently includes matches from other subjects
+      - alert: MemoryLexicalSubjectMixed
+        expr: |
+          (
+            sum by (job, purpose) (
+              increase(memory_lexical_subject_recalls_total{outcome="mixed_subjects"}[15m])
+            )
+            /
+            sum by (job, purpose) (increase(memory_lexical_subject_recalls_total[15m]))
+          ) > 0.25
+          and on (job, purpose)
+          sum by (job, purpose) (increase(memory_lexical_subject_recalls_total[15m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Natural-query recall frequently mixes subjects despite a unique text match
+      - alert: MemoryQueryEmbeddingFallback
+        expr: |
+          (
+            sum by (job) (increase(memory_query_embedding_fallbacks_total[15m]))
+            /
+            sum by (job) (increase(memory_recall_stage_duration_seconds_count{stage="query_embedding"}[15m]))
+          ) > 0.2
+          and on (job)
+          sum by (job) (increase(memory_recall_stage_duration_seconds_count{stage="query_embedding"}[15m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Query embedding frequently falls back to text recall
+      - alert: MemoryRerankFallback
+        expr: |
+          (
+            sum by (job) (increase(memory_rerank_fallbacks_total[15m]))
+            /
+            sum by (job) (increase(memory_recall_stage_duration_seconds_count{stage="rerank"}[15m]))
+          ) > 0.2
+          and on (job)
+          sum by (job) (increase(memory_recall_stage_duration_seconds_count{stage="rerank"}[15m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Reranking frequently falls back to the fused recall order
+      - alert: MemoryDeletionQueueDelayed
+        expr: |
+          max by (job) (
+            (time() - memory_worker_oldest_pending_deletion_timestamp_seconds)
+            and (memory_worker_oldest_pending_deletion_timestamp_seconds > 0)
+            and (time() - memory_worker_deletion_queue_last_success_timestamp_seconds < 180)
+          ) > 600
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: A memory deletion has been unfinished for more than ten minutes
+      - alert: MemoryHybridExtractionDegraded
+        expr: |
+          (
+            sum by (job) (increase(memory_hybrid_extractions_total{outcome="degraded"}[15m]))
+            /
+            sum by (job) (increase(memory_hybrid_extractions_total[15m]))
+          ) > 0.2
+          and on (job)
+          sum by (job) (increase(memory_hybrid_extractions_total[15m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Hybrid memory extraction frequently completes with an extractor unavailable
+      - alert: MemoryExtractionQueueDelayed
+        expr: |
+          max by (job) (
+            (time() - memory_worker_oldest_pending_extraction_timestamp_seconds)
+            and (memory_worker_oldest_pending_extraction_timestamp_seconds > 0)
+            and (time() - memory_worker_extraction_queue_last_success_timestamp_seconds < 180)
+          ) > 600
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: A memory extraction has been unfinished for more than ten minutes
+      - alert: MemoryExtractionQueueProbeStale
+        expr: |
+          time() - max by (job) (memory_worker_extraction_queue_last_success_timestamp_seconds) >= 180
+          or on (job)
+          (
+            group by (job) (up{memory_component="worker"})
+            unless on (job)
+            max by (job) (memory_worker_extraction_queue_last_success_timestamp_seconds)
+          )
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: No worker has recently observed the memory extraction queue
+      - alert: MemoryExtractionTerminalFailure
+        expr: |
+          max by (job) (
+            memory_worker_latest_terminal_extraction_failure_timestamp_seconds
+            and (memory_worker_latest_terminal_extraction_failure_timestamp_seconds > 0)
+            and (time() - memory_worker_latest_terminal_extraction_failure_timestamp_seconds < 3600)
+            and (time() - memory_worker_extraction_queue_last_success_timestamp_seconds < 180)
+          ) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: A memory extraction failed permanently during the past hour
+      - alert: MemoryDeletionQueueProbeStale
+        expr: |
+          time() - max by (job) (memory_worker_deletion_queue_last_success_timestamp_seconds) >= 180
+          or on (job)
+          (
+            group by (job) (up{memory_component="worker"})
+            unless on (job)
+            max by (job) (memory_worker_deletion_queue_last_success_timestamp_seconds)
+          )
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: No worker has recently observed the memory deletion queue
+      - alert: MemoryDeletionTerminalFailure
+        expr: |
+          max by (job) (
+            memory_worker_latest_terminal_deletion_failure_timestamp_seconds
+            and (memory_worker_latest_terminal_deletion_failure_timestamp_seconds > 0)
+            and (time() - memory_worker_latest_terminal_deletion_failure_timestamp_seconds < 3600)
+            and (time() - memory_worker_deletion_queue_last_success_timestamp_seconds < 180)
+          ) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: A memory deletion exhausted its retries during the past hour

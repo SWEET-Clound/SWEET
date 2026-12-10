@@ -2,10 +2,12 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import AnyHttpUrl, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from memory_system.event_cipher import EventCipher
+
+DEFAULT_RAW_EVENT_RETENTION_DAYS = 30
 
 
 def require_verified_database_tls(database_url: str, name: str) -> None:
@@ -15,6 +17,20 @@ def require_verified_database_tls(database_url: str, name: str) -> None:
         raise ValueError(f"{name} is invalid") from None
     if query.get("sslmode") != ["verify-full"]:
         raise ValueError(f"{name} must specify sslmode=verify-full in production")
+
+
+def _require_model_gateway_https(url: str) -> None:
+    message = "MEMORY_MODEL_BASE_URL must be an HTTPS base URL without credentials, query or fragment"
+    try:
+        gateway = urlsplit(url)
+        port = gateway.port
+    except ValueError:
+        raise ValueError(message) from None
+    if (
+        gateway.scheme != "https" or not gateway.hostname or port == 0
+        or gateway.username is not None or "?" in url or "#" in url
+    ):
+        raise ValueError(message)
 
 
 def _read_event_key(value: SecretStr | None, path: Path | None, name: str) -> str | None:
@@ -37,6 +53,7 @@ class Settings(BaseSettings):
         env_prefix="MEMORY_",
         env_file=".env",
         extra="forbid",
+        hide_input_in_errors=True,
     )
 
     database_url: SecretStr
@@ -61,10 +78,17 @@ class Settings(BaseSettings):
     model_max_attempts: int = Field(default=2, ge=1, le=3)
     embedding_model: str | None = None
     embedding_dimensions: int | None = Field(default=None, ge=1, le=4096)
+    query_embedding_timeout_seconds: float | None = Field(default=None, ge=1, le=300)
+    embedding_use_pgvector: bool = False
     rerank_model: str | None = None
-    raw_event_retention_days: int = Field(default=30, ge=1)
+    rerank_timeout_seconds: float | None = Field(default=None, ge=1, le=300)
+    forward_tracestate: bool = False
+    queue_tracestate: bool = False
+    otlp_trace_endpoint: AnyHttpUrl | None = None
+    raw_event_retention_days: int = Field(default=DEFAULT_RAW_EVENT_RETENTION_DAYS, ge=1)
     working_memory_ttl_hours: int = Field(default=72, ge=1)
     max_context_tokens: int = Field(default=2048, ge=256, le=4096)
+    context_token_encoding: str | None = None
     event_write_limit_per_minute: int = Field(default=120, ge=1, le=100_000)
     command_write_limit_per_minute: int = Field(default=30, ge=1, le=100_000)
     worker_concurrency: int = Field(default=4, ge=1, le=64)
@@ -87,6 +111,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_security_mode(self) -> "Settings":
+        endpoint = self.otlp_trace_endpoint
+        if endpoint and any(value is not None for value in (
+            endpoint.username, endpoint.password, endpoint.query, endpoint.fragment,
+        )):
+            raise ValueError("OTLP endpoint must be a URL without credentials, query or fragment")
         has_primary = (
             self.event_encryption_key is not None or self.event_encryption_key_file is not None
         )
@@ -103,6 +132,8 @@ class Settings(BaseSettings):
                 raise ValueError("development JWT secret is forbidden in production")
             if not self.jwks_url:
                 raise ValueError("JWKS URL is required in production")
+            if self.model_base_url:
+                _require_model_gateway_https(self.model_base_url)
             for name, url in (
                 ("MEMORY_DATABASE_URL", self.database_url),
                 ("MEMORY_WORKER_DATABASE_URL", self.worker_database_url),

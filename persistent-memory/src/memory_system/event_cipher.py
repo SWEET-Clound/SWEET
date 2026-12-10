@@ -23,12 +23,13 @@ def _decode_key(encoded_key: str) -> bytes:
 class EventCipher:
     def __init__(self, encoded_key: str, fallback_encoded_key: str | None = None) -> None:
         key = _decode_key(encoded_key)
+        fallback_key = _decode_key(fallback_encoded_key) if fallback_encoded_key is not None else None
+        if fallback_key == key:
+            raise ValueError("primary and fallback event encryption keys must differ")
         self.key_id = hashlib.sha256(key).hexdigest()[:32]
+        self.fallback_key_id = hashlib.sha256(fallback_key).hexdigest()[:32] if fallback_key is not None else None
         self.aead = AESGCM(key)
-        self.fallback = (
-            AESGCM(_decode_key(fallback_encoded_key))
-            if fallback_encoded_key is not None else None
-        )
+        self.fallback = AESGCM(fallback_key) if fallback_key is not None else None
 
     def encrypt(self, event_id: str, content: str, metadata: dict[str, Any]) -> bytes:
         nonce = os.urandom(12)

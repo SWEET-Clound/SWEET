@@ -6,10 +6,12 @@ x-memory-env: &memory-env
   MEMORY_EXTRACTION_MODE: heuristic
   MEMORY_EVENT_WRITE_LIMIT_PER_MINUTE: 120
   MEMORY_COMMAND_WRITE_LIMIT_PER_MINUTE: 30
+  MEMORY_RAW_EVENT_RETENTION_DAYS: ${MEMORY_RAW_EVENT_RETENTION_DAYS:-30}
 
 services:
   db:
     image: pgvector/pgvector:0.8.7-pg16-bookworm
+    command: ["postgres", "-c", "log_parameter_max_length=0", "-c", "log_parameter_max_length_on_error=0"]
     environment:
       POSTGRES_DB: memory
       POSTGRES_USER: memory
@@ -42,9 +44,14 @@ services:
     build:
       context: .
       dockerfile: deploy/Dockerfile
+      args:
+        MEMORY_CONTEXT_TOKEN_ENCODING: ${MEMORY_CONTEXT_TOKEN_ENCODING:-}
     command: ["memory-api"]
     environment:
       <<: *memory-env
+      MEMORY_OTLP_TRACE_ENDPOINT:
+      OTEL_EXPORTER_OTLP_TRACES_HEADERS:
+      MEMORY_EMBEDDING_USE_PGVECTOR:
       MEMORY_DATABASE_URL: postgresql+psycopg://memory_app:memory-app-local@db:5432/memory
     ports:
       - "127.0.0.1:8080:8080"
@@ -70,6 +77,9 @@ services:
     command: ["memory-worker"]
     environment:
       <<: *memory-env
+      MEMORY_OTLP_TRACE_ENDPOINT:
+      OTEL_EXPORTER_OTLP_TRACES_HEADERS:
+      MEMORY_EMBEDDING_USE_PGVECTOR:
       MEMORY_DATABASE_URL: postgresql+psycopg://memory_worker:memory-worker-local@db:5432/memory
       MEMORY_WORKER_DATABASE_URL: postgresql+psycopg://memory_worker:memory-worker-local@db:5432/memory
       MEMORY_WORKER_METRICS_HOST: 0.0.0.0
@@ -78,7 +88,7 @@ services:
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "memory-worker-health"]
+      test: ["CMD", "memory-worker-health", "--check-event-loop"]
       interval: 10s
       timeout: 5s
       retries: 6

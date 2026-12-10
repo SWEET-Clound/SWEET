@@ -6,7 +6,15 @@ from enum import StrEnum
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, Field
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StringConstraints,
+)
 
 
 def _bounded_metadata(value: dict[str, Any]) -> dict[str, Any]:
@@ -24,6 +32,7 @@ def _uuid_text(value: str) -> str:
 
 
 UUIDText = Annotated[str, AfterValidator(_uuid_text)]
+ExplicitSubjectKey = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_.:-]{0,127}$")]
 
 
 class EventSource(StrEnum):
@@ -87,6 +96,7 @@ class InteractionEvent(BaseModel):
     occurred_at: AwareDatetime
     metadata: BoundedMetadata = Field(default_factory=dict)
     allow_memory_extraction: bool = False
+    prohibit_memory: StrictBool = False
 
 
 class RecallRequest(BaseModel):
@@ -95,6 +105,7 @@ class RecallRequest(BaseModel):
     agent_id: str
     thread_id: str
     query: str = Field(min_length=1, max_length=10_000)
+    subject_key: ExplicitSubjectKey | None = None
     purpose: Literal["conversation", "task", "history", "support"]
     token_budget: int = Field(ge=0, le=4096)
     now: AwareDatetime
@@ -108,8 +119,12 @@ class MemoryContextItem(BaseModel):
     valid_to: datetime | None
     confidence: float
     source_event_ids: list[str]
+    source_occurred_at: AwareDatetime | None = None
     conflict_memory_ids: list[str] = Field(default_factory=list)
     query_matched: bool = Field(default=False, exclude=True)
+    subject_matches_query: bool | None = Field(default=None, exclude=True)
+    subject_key: str | None = Field(default=None, exclude=True)
+    lexical_subject_match: bool = Field(default=False, exclude=True)
     rerank_eligible: bool = Field(default=False, exclude=True)
     expires_at: datetime | None = None
     affect: AffectSignal | None = None
@@ -168,6 +183,15 @@ class MemoryListQuery(BaseModel):
     statuses: list[str] = Field(default_factory=lambda: ["active"])
     cursor: str | None = None
     limit: int = Field(default=50, ge=1, le=101)
+
+
+ConflictClassification = Literal["contradictory", "equivalent", "compatible", "uncertain"]
+
+
+class MemoryConflictAssessment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    classification: ConflictClassification
 
 
 class MemorySummary(BaseModel):
@@ -241,6 +265,12 @@ class BackgroundConsolidationConfirmation(BaseModel, extra="forbid"):
     source_event_id: UUIDText
 
 
+class BackgroundConsolidationDraftEdit(BaseModel, extra="forbid"):
+    ordinal: int = Field(ge=0, le=2)
+    draft: MemoryCandidate
+    statement: str = Field(min_length=1, max_length=10_000)
+
+
 class CandidateDecision(BaseModel):
     candidate: MemoryCandidate
     outcome: Literal["stored", "quarantined", "rejected"]
@@ -270,6 +300,7 @@ class RememberCommand(BaseModel):
     source_event_id: str
     supporting_event_ids: list[str] = Field(default_factory=list, max_length=8)
     expires_at: AwareDatetime | None = None
+    subject_key: ExplicitSubjectKey | None = None
 
 
 class RememberProcedureCommand(BaseModel):
@@ -286,6 +317,7 @@ class CorrectCommand(BaseModel):
     memory_id: str
     replacement: str = Field(min_length=1, max_length=10_000)
     source_event_id: str
+    expires_at: AwareDatetime | None = None
 
 
 class CorrectProcedureCommand(BaseModel):
@@ -294,6 +326,12 @@ class CorrectProcedureCommand(BaseModel):
     memory_id: str
     replacement: str = Field(min_length=1, max_length=10_000)
     source_event_id: str
+
+
+class CancelEpisodeCommand(BaseModel):
+    action: Literal["cancel_episode"]
+    scope: MemoryScope
+    memory_id: str
 
 
 class ForgetCommand(BaseModel):
@@ -313,6 +351,7 @@ MemoryCommand = Annotated[
     | RememberProcedureCommand
     | CorrectCommand
     | CorrectProcedureCommand
+    | CancelEpisodeCommand
     | ForgetCommand
     | DoNotRememberCommand,
     Field(discriminator="action"),
@@ -325,6 +364,7 @@ class EventRequest(BaseModel):
     content: str = Field(min_length=1, max_length=100_000)
     occurred_at: AwareDatetime
     metadata: BoundedMetadata = Field(default_factory=dict)
+    prohibit_memory: StrictBool = False
 
     def to_domain(self, identity: Identity, idempotency_key: str) -> InteractionEvent:
         return InteractionEvent(
@@ -336,15 +376,22 @@ class EventRequest(BaseModel):
             occurred_at=self.occurred_at,
             metadata=self.metadata,
             allow_memory_extraction=identity.memory_write,
+            prohibit_memory=self.prohibit_memory,
         )
 
 
 class RecallRequestBody(BaseModel):
     thread_id: str = Field(min_length=1, max_length=128)
     query: str = Field(min_length=1, max_length=10_000)
+    subject_key: ExplicitSubjectKey | None = None
     purpose: Literal["conversation", "task", "history", "support"]
     token_budget: int = Field(ge=0, le=4096)
     request_time: AwareDatetime
+
+
+class EpisodeLookupRequest(BaseModel):
+    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+    limit: int = Field(default=5, ge=1, le=10)
 
 
 class RememberRequest(BaseModel):
@@ -353,6 +400,7 @@ class RememberRequest(BaseModel):
     source_event_id: UUIDText
     supporting_event_ids: list[UUIDText] = Field(default_factory=list, max_length=8)
     expires_at: AwareDatetime | None = None
+    subject_key: ExplicitSubjectKey | None = None
 
 
 class RememberProcedureRequest(BaseModel):
@@ -367,6 +415,7 @@ class CorrectRequest(BaseModel):
     memory_id: UUIDText
     replacement: str = Field(min_length=1, max_length=10_000)
     source_event_id: UUIDText
+    expires_at: AwareDatetime | None = None
 
 
 class CorrectProcedureRequest(BaseModel):
@@ -374,6 +423,11 @@ class CorrectProcedureRequest(BaseModel):
     memory_id: UUIDText
     replacement: str = Field(min_length=1, max_length=10_000)
     source_event_id: UUIDText
+
+
+class CancelEpisodeRequest(BaseModel):
+    action: Literal["cancel_episode"]
+    memory_id: UUIDText
 
 
 class ForgetRequest(BaseModel):
@@ -391,6 +445,7 @@ CommandRequest = Annotated[
     | RememberProcedureRequest
     | CorrectRequest
     | CorrectProcedureRequest
+    | CancelEpisodeRequest
     | ForgetRequest
     | DoNotRememberRequest,
     Field(discriminator="action"),
@@ -427,4 +482,6 @@ class EventJob(BaseModel):
     event_id: str
     event: InteractionEvent
     attempts: int
+    traceparent: str | None = None
+    tracestate: str | None = Field(default=None, repr=False, exclude=True)
 

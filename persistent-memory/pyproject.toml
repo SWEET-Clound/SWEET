@@ -31,8 +31,11 @@ memory-migrate = "memory_system.dev:migrate_main"
 memory-dev-token = "memory_system.dev:token_main"
 memory-smoke = "memory_system.dev:smoke_main"
 memory-eval = "memory_system.eval:main"
+memory-replay-deletions = "memory_system.replay:main"
 
 [project.optional-dependencies]
+tokenizer = ["tiktoken==0.12.0"]
+otel = ["opentelemetry-exporter-otlp-proto-http==1.45.2"]
 test = [
   "pytest==8.4.2",
   "pytest-asyncio==0.26.0",

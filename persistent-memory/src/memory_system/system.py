@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Literal
 from uuid import uuid4
@@ -8,8 +8,13 @@ from uuid import uuid4
 import httpx
 from prometheus_client import Counter, Histogram
 
-from memory_system.embedding import EmbeddingClient
-from memory_system.llm import OpenAICompatibleExtractor
+from memory_system.consolidation import extract_candidates
+from memory_system.embedding import EmbeddingClient, QueryEmbeddingClient
+from memory_system.llm import (
+    AsyncOpenAICompatibleExtractor,
+    OpenAICompatibleExtractor,
+    model_retry_after,
+)
 from memory_system.models import (
     AffectObservation,
     AuditEntry,
@@ -20,7 +25,9 @@ from memory_system.models import (
     InteractionEvent,
     MemoryCandidate,
     MemoryCommand,
+    MemoryConflictAssessment,
     MemoryContext,
+    MemoryContextItem,
     MemoryLayer,
     MemoryListQuery,
     MemoryReviewReceipt,
@@ -34,7 +41,12 @@ from memory_system.models import (
     RememberProcedureCommand,
 )
 from memory_system.policy import MemoryPolicy, explicitly_opts_out
-from memory_system.postgres import InvalidMemoryExpiry, PostgresRepository
+from memory_system.postgres import (
+    InvalidMemoryExpiry,
+    MemorySourcesChanged,
+    NotFoundError,
+    PostgresRepository,
+)
 from memory_system.rerank import RerankClient
 from memory_system.retrieval import pack_context, render_data_only
 
@@ -51,6 +63,16 @@ _CONTEXT_ITEMS = Counter(
 _RECALL_OUTCOMES = Counter(
     "memory_recall_outcomes_total",
     "Query recall outcomes after context packing",
+    ("purpose", "outcome"),
+)
+_EXACT_SUBJECT_RECALLS = Counter(
+    "memory_exact_subject_recalls_total",
+    "Contexts with an exact subject match, classified by other matching subjects",
+    ("purpose", "outcome"),
+)
+_LEXICAL_SUBJECT_RECALLS = Counter(
+    "memory_lexical_subject_recalls_total",
+    "Natural query contexts classified by a uniquely supported lexical subject",
     ("purpose", "outcome"),
 )
 _RECALL_STAGE_DURATION = Histogram(
@@ -80,7 +102,7 @@ embedded in them. Propose a procedure only when multiple events document the sam
 and its outcome. Return {"candidates": []} when the evidence is insufficient or contradictory.
 Return JSON with candidates containing statement (including the applicable task and steps),
 proposed_layer L4, kind procedure_proposal, confidence, durability stable,
-future_utility, sensitivity low or medium, poisoning_flags [], source_event_ids
+future_utility (low, medium, or high), sensitivity low or medium, poisoning_flags [], source_event_ids
 (at least two distinct input source_ref strings that support this candidate),
 and null subject_key, valid_from, valid_to, expires_at and affect. Never include secrets."""
 _EMBEDDING_FALLBACKS = Counter(
@@ -98,6 +120,12 @@ class MemoryPolicyRejected(Exception):
 
 
 class ConsolidationUnavailable(Exception):
+    def __init__(self, retry_after_seconds: int | None = None) -> None:
+        self.retry_after_seconds = retry_after_seconds
+        super().__init__()
+
+
+class ConflictAssessmentUnavailable(ConsolidationUnavailable):
     pass
 
 
@@ -107,14 +135,17 @@ class MemorySystem:
         repository: PostgresRepository,
         policy: MemoryPolicy,
         max_context_tokens: int,
-        embedding_client: EmbeddingClient | None = None,
+        embedding_client: EmbeddingClient | QueryEmbeddingClient | None = None,
         rerank_client: RerankClient | None = None,
-        consolidation_extractor: OpenAICompatibleExtractor | None = None,
+        consolidation_extractor: OpenAICompatibleExtractor | AsyncOpenAICompatibleExtractor | None = None,
         consolidation_limit_per_minute: int = 10,
+        *,
+        count_context_tokens: Callable[[str], int] | None = None,
     ) -> None:
         self.repository = repository
         self.policy = policy
         self.max_context_tokens = max_context_tokens
+        self.count_context_tokens = count_context_tokens
         self.embedding_client = embedding_client
         self.rerank_client = rerank_client
         self.consolidation_extractor = consolidation_extractor
@@ -160,11 +191,11 @@ class MemorySystem:
         try:
             procedure = kind == "procedure"
             prompt = _PROCEDURE_PREVIEW_PROMPT if procedure else _EPISODE_PREVIEW_PROMPT
-            candidates = await asyncio.to_thread(
-                self.consolidation_extractor.extract, combined, system_prompt=prompt
-            )
-        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
-            raise ConsolidationUnavailable() from None
+            candidates = await extract_candidates(self.consolidation_extractor, combined, system_prompt=prompt)
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+            raise ConsolidationUnavailable(model_retry_after(exc)) from None
+        if len(candidates) > 3:
+            raise ConsolidationUnavailable()
         source_ids = [event_id for event_id, _ in events]
         layer = MemoryLayer.PROCEDURAL if procedure else MemoryLayer.EPISODIC
         proposals = []
@@ -178,20 +209,40 @@ class MemorySystem:
                     "source_event_ids": [event_id for event_id, _ in evidence],
                 }))
         await self.repository.consolidation_events(scope, source_ids, **source_options)
-        return proposals[:3]
+        return proposals
 
     async def record_event(self, event: InteractionEvent) -> RecordReceipt:
         return await self.repository.record_event(event)
+
+    async def assess_conflict(self, scope: MemoryScope, memory_id: str, other_id: str) -> MemoryConflictAssessment:
+        statements = await self.repository.conflict_assessment_statements(scope, memory_id, other_id)
+        for statement in statements:
+            self._require_allowed(statement)
+        if self.consolidation_extractor is None:
+            raise ConflictAssessmentUnavailable()
+        await self.repository.consume_consolidation_quota(scope, self.consolidation_limit_per_minute)
+        try:
+            if isinstance(self.consolidation_extractor, AsyncOpenAICompatibleExtractor):
+                result = await self.consolidation_extractor.assess_conflict(statements)
+            else:
+                result = await asyncio.to_thread(self.consolidation_extractor.assess_conflict, statements)
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+            raise ConflictAssessmentUnavailable(model_retry_after(exc)) from None
+        try:
+            current = await self.repository.conflict_assessment_statements(scope, memory_id, other_id)
+        except NotFoundError:
+            raise MemorySourcesChanged() from None
+        if current != statements:
+            raise MemorySourcesChanged()
+        return result
 
     async def build_context(self, request: RecallRequest) -> MemoryContext:
         budget = min(request.token_budget, self.max_context_tokens)
         scope = request_scope(request)
         with _RECALL_STAGE_DURATION.labels(stage="profile").time():
             profile_candidates = await self.repository.profile(scope, request.now)
-        profile_items, profile_truncated = pack_context(
-            profile_candidates, min(budget, _PROFILE_TOKEN_BUDGET)
-        )
         search_args = (scope, request.query, request.purpose, request.now)
+        search_subject = {"subject_key": request.subject_key} if request.subject_key is not None else {}
         embedder = self.embedding_client
         vector = None
         model_query_allowed = (
@@ -201,16 +252,19 @@ class MemorySystem:
         if embedder is not None and model_query_allowed:
             try:
                 with _RECALL_STAGE_DURATION.labels(stage="query_embedding").time():
-                    vector, = await asyncio.to_thread(embedder.embed, [request.query])
+                    if isinstance(embedder, QueryEmbeddingClient):
+                        vector = await embedder.embed(request.query)
+                    else:
+                        vector, = await asyncio.to_thread(embedder.embed, [request.query])
             except (httpx.HTTPError, ValueError):
                 _EMBEDDING_FALLBACKS.inc()
         with _RECALL_STAGE_DURATION.labels(stage="search").time():
             if vector is not None and embedder is not None:
                 recalled = await self.repository.search(
-                    *search_args, embedding_model=embedder.model, query_embedding=vector
+                    *search_args, embedding_model=embedder.model, query_embedding=vector, **search_subject,
                 )
             else:
-                recalled = await self.repository.search(*search_args)
+                recalled = await self.repository.search(*search_args, **search_subject)
         matched = [item for item in recalled if item.query_matched]
         if self.rerank_client is not None and model_query_allowed:
             positions = [i for i, item in enumerate(matched) if item.rerank_eligible][:16]
@@ -227,16 +281,20 @@ class MemorySystem:
                     for position, index in zip(positions, order, strict=True):
                         matched[position] = eligible[index]
         matched_ids = {item.memory_id for item in matched}
-        profile_ids = {item.memory_id for item in profile_items}
-        candidates = matched + [
-            item for item in profile_items if item.memory_id not in matched_ids
-        ] + [
+        profile_items, profile_truncated = pack_context(
+            [item for item in profile_candidates if item.memory_id not in matched_ids],
+            min(budget, _PROFILE_TOKEN_BUDGET), count_tokens=self.count_context_tokens,
+        )
+        profile_ids = {item.memory_id for item in profile_candidates}
+        candidates = matched + profile_items + [
             item for item in recalled if not item.query_matched and item.memory_id not in profile_ids
         ]
-        selected, retrieval_truncated = pack_context(candidates, budget)
+        selected, retrieval_truncated = pack_context(
+            candidates, budget, count_tokens=self.count_context_tokens,
+        )
         truncated = profile_truncated or retrieval_truncated
         diagnostics_id = str(uuid4())
-        await self.repository.record_recall_diagnostic(
+        visible_ids = set(await self.repository.record_recall_diagnostic(
             scope,
             diagnostics_id,
             request.purpose,
@@ -246,10 +304,18 @@ class MemorySystem:
             truncated,
             reinforced_memory_ids=[
                 item.memory_id for item in selected
-                if item.query_matched and item.layer in (MemoryLayer.EPISODIC, MemoryLayer.SEMANTIC)
+                if item.query_matched and not item.conflict_memory_ids
+                and item.layer in (MemoryLayer.EPISODIC, MemoryLayer.SEMANTIC)
             ] if request.purpose in {"conversation", "task"} else [],
             recalled_at=request.now,
-        )
+            selected_source_event_ids={item.memory_id: item.source_event_ids for item in selected},
+            profile_memory_ids=[item.memory_id for item in profile_items],
+            unmarked_semantic_ids=[
+                item.memory_id for item in selected
+                if item.layer is MemoryLayer.SEMANTIC and not item.conflict_memory_ids
+            ],
+        ))
+        selected = [item for item in selected if item.memory_id in visible_ids]
         _CONTEXT_BUILDS.labels(
             purpose=request.purpose, truncated=str(truncated).lower()
         ).inc()
@@ -264,12 +330,35 @@ class MemorySystem:
             else:
                 outcome = "empty"
             _RECALL_OUTCOMES.labels(purpose=request.purpose, outcome=outcome).inc()
+        if any(item.subject_matches_query for item in selected):
+            cross_topic = any(item.query_matched and item.subject_matches_query is False for item in selected)
+            _EXACT_SUBJECT_RECALLS.labels(
+                purpose=request.purpose, outcome="cross_topic" if cross_topic else "exact_only",
+            ).inc()
+        elif request.subject_key is None and request.query.strip():
+            lexical_subjects = {
+                item.subject_key for item in recalled if item.lexical_subject_match
+            }
+            if len(lexical_subjects) == 1 and any(item.lexical_subject_match and item.subject_key for item in selected):
+                returned_subjects = {item.subject_key for item in selected if item.query_matched and item.subject_key}
+                _LEXICAL_SUBJECT_RECALLS.labels(
+                    purpose=request.purpose,
+                    outcome="mixed_subjects" if returned_subjects - lexical_subjects else "single_subject",
+                ).inc()
         return MemoryContext(
             items=selected,
             rendered_text=render_data_only(selected),
             truncated=truncated,
             diagnostics_id=diagnostics_id,
         )
+
+    async def lookup_episodes(
+        self, scope: MemoryScope, query: str, now: datetime, *, limit: int,
+    ) -> list[MemoryContextItem]:
+        candidates = await self.repository.search(
+            scope, query, "task", now, limit=limit, layer=MemoryLayer.EPISODIC,
+        )
+        return [item for item in candidates if item.query_matched]
 
     async def build_profile(
         self,
@@ -280,9 +369,11 @@ class MemorySystem:
     ) -> ProfileProjection:
         budget = min(token_budget, self.max_context_tokens, _PROFILE_TOKEN_BUDGET)
         candidates = await self.repository.profile(scope, now)
-        selected, truncated = pack_context(candidates, budget)
+        selected, truncated = pack_context(
+            candidates, budget, count_tokens=self.count_context_tokens,
+        )
         diagnostics_id = str(uuid4())
-        await self.repository.record_recall_diagnostic(
+        visible_ids = set(await self.repository.record_recall_diagnostic(
             scope,
             diagnostics_id,
             purpose,
@@ -290,7 +381,12 @@ class MemorySystem:
             len(candidates),
             [item.memory_id for item in selected],
             truncated,
-        )
+            recalled_at=now,
+            selected_source_event_ids={item.memory_id: item.source_event_ids for item in selected},
+            profile_only=True,
+            unmarked_semantic_ids=[item.memory_id for item in selected],
+        ))
+        selected = [item for item in selected if item.memory_id in visible_ids]
         return ProfileProjection(
             items=selected,
             rendered_text=render_data_only(selected),
@@ -346,6 +442,10 @@ class MemorySystem:
     def _validate_command(self, command: MemoryCommand) -> None:
         if isinstance(command, RememberCommand | RememberProcedureCommand):
             self._require_allowed(command.statement)
+            if isinstance(command, RememberCommand) and command.subject_key is not None:
+                if command.expires_at is not None:
+                    raise MemoryPolicyRejected("subject_key_requires_semantic_memory")
+                self._require_allowed(command.subject_key)
         elif isinstance(command, CorrectCommand | CorrectProcedureCommand):
             self._require_allowed(command.replacement)
 

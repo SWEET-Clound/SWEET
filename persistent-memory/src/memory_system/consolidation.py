@@ -1,10 +1,12 @@
 import asyncio
 import logging
+import re
 from datetime import datetime, timedelta
 from typing import Literal
 
 from prometheus_client import Counter
 
+from memory_system.llm import AsyncOpenAICompatibleExtractor
 from memory_system.models import (
     AffectSignal,
     CandidateDecision,
@@ -28,14 +30,113 @@ _NEGATIVE_HIGH_AROUSAL = (
     "overwhelmed",
     "extremely anxious",
 )
+_HIGH_AROUSAL_MENTION = re.compile(
+    r"(?P<negation>(?:并没有|并不是|不再|并不|没有|不算|不至于|不|没|\bnot)\s*)?"
+    + "(?:" + "|".join(map(re.escape, _NEGATIVE_HIGH_AROUSAL)) + ")",
+    re.IGNORECASE,
+)
+_CLAUSES = re.compile(r"[^，,。！？!?；;\n]*[，,。！？!?；;\n]+|[^，,。！？!?；;\n]+")
+_CLAUSE_OPENING = r"\s*(?:(?:可是|但是|不过|而|但)\s*)?"
+_THIRD_PARTY = r"(?:他们|她们|他|她|同事|朋友|室友|家人|队友|别人|对方|有人)"
+_REPORTED_QUOTE = re.compile(
+    r"(?:^|(?<=[，,。！？!?；;\n]))" + _CLAUSE_OPENING + r"(?:我的?)?" + _THIRD_PARTY
+    + r"(?:告诉我|对我说|跟我说|问我|表示|提到|说|问)\s*[：:]?\s*"
+    + r'(?:“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|"[^"\n]*")'
+)
+_REPORTED_AFFECT_PREFIX = re.compile(
+    _CLAUSE_OPENING + r"(?:听说|据说)?(?:我的?)?" + _THIRD_PARTY
+    + r"(?:说|表示|觉得|感觉|提到|告诉我|他们|她们|他|她|自己|也|依然|仍然|今天|现在|目前|很|正)*\s*"
+)
+_SELF_AFFECT_CLAUSE = re.compile(_CLAUSE_OPENING + r"我")
+_PAST_AFFECT_PREFIX = re.compile(
+    _CLAUSE_OPENING + r"我?"
+    r"(?:昨天|前天|上周|上个月|昨晚|昨夜|之前|那时候|那时|当时|那天|曾经|原先|原本|今天早些时候)"
+    r"我?(?:一度|曾经|感觉|觉得|确实|也|很)*\s*"
+)
+_CURRENT_AFFECT_CLAUSE = re.compile(
+    _CLAUSE_OPENING + r"我?(?:现在|目前|今天|此刻|到现在|仍然|依然|依旧|还在|还是)"
+)
 _BOUNDED_EVENT_MARKERS = ("会议", "预约", "截止", "提醒我", "计划", "复诊", "面试")
 _TIME_MARKERS = ("明天", "后天", "下周", "下个月", "上午", "下午", "今晚")
+_EXPLICIT_EVENT_PRIORITY = re.compile(
+    r"(?<!不)(?<!不用)(?<!不必)(?<!无需)(?<!不要)(?<!别)提醒我"
+    r"|(?:届时|到时)截止|截止(?:时间|日期)?\s*(?:是|为|在|到|于)"
+)
+_CANCELLED_COMMITMENT = re.compile(
+    r"(?<!没有)(?<!并未)(?<!并非)(?<!不是)"
+    r"(?:已(?:经)?取消|取消了|不再举行|不(?:再|打算|会)?(?:参加|出席))"
+)
+_ORIGINAL_COMMITMENT_TIME = re.compile(r"\s*(?:原定|原计划)")
+_UNSCHEDULED_COMMITMENT = re.compile(
+    r"(?:时间|日期)\s*(?:待定|未定|尚未确定|还没确定|还未确定)"
+)
+_UNQUALIFIED_TIME = re.compile(_CLAUSE_OPENING + r"(?:具体|确切)?\s*")
+_ILLUSTRATIVE_SENTENCE = re.compile(
+    r"(?:^|(?<=[。！？!?；;\n]))[ \t]*(?:我?只是[ \t]*)?"
+    r"(?:举例|举个例子|例如|比如|假设|假如)[^。！？!?；;\n]*[。！？!?；;]?"
+)
 _LOG = logging.getLogger(__name__)
+_SENSITIVITY_ORDER = ("low", "medium", "high", "secret")
+_HYBRID_EXTRACTIONS = Counter(
+    "memory_hybrid_extractions_total", "Hybrid extraction results before candidate policy", ("outcome",),
+)
+for _outcome in ("complete", "degraded", "failed"):
+    _HYBRID_EXTRACTIONS.labels(outcome=_outcome)
+
 _CANDIDATE_DECISIONS = Counter(
     "memory_candidate_decisions_total",
     "Policy decisions for extracted memory candidates",
     ("decision", "reason", "layer"),
 )
+
+
+def _current_affect_text(text: str) -> str:
+    clauses = []
+    excluded: Literal["reported", "past"] | None = None
+    for match in _CLAUSES.finditer(text):
+        clause = match.group()
+        affect = _HIGH_AROUSAL_MENTION.search(clause)
+        prefix = clause[:affect.start()] if affect else ""
+        if _REPORTED_AFFECT_PREFIX.fullmatch(prefix):
+            excluded = "reported"
+        elif _PAST_AFFECT_PREFIX.fullmatch(prefix):
+            excluded = "past"
+        elif (
+            (excluded == "reported" and _SELF_AFFECT_CLAUSE.match(clause))
+            or (excluded == "past" and _CURRENT_AFFECT_CLAUSE.match(clause))
+        ):
+            excluded = None
+        if excluded is None:
+            clauses.append(clause)
+        if clause[-1] not in "，,":
+            excluded = None
+    return "".join(clauses)
+
+
+def _active_commitment_text(text: str) -> str:
+    clauses = []
+    cancelled = False
+    for match in _CLAUSES.finditer(text):
+        clause = match.group()
+        unscheduled = _UNSCHEDULED_COMMITMENT.search(clause)
+        if unscheduled:
+            if (
+                clauses and clauses[-1][-1] in "，,"
+                and (
+                    _UNQUALIFIED_TIME.fullmatch(clause[:unscheduled.start()])
+                    or not any(marker in clauses[-1] for marker in _TIME_MARKERS)
+                )
+            ):
+                clauses.pop()
+            cancelled = False
+            continue
+        omitted = _CANCELLED_COMMITMENT.search(clause) or (
+            cancelled and _ORIGINAL_COMMITMENT_TIME.match(clause)
+        )
+        if not omitted:
+            clauses.append(clause)
+        cancelled = bool(omitted) and clause[-1] in "，,"
+    return "".join(clauses)
 
 
 class HeuristicExtractor:
@@ -64,8 +165,20 @@ class HeuristicExtractor:
                 )
             ]
 
+        current = _ILLUSTRATIVE_SENTENCE.sub("", _REPORTED_QUOTE.sub(" ", event.content))
+        affect_text = _current_affect_text(current)
+        commitment_text = _active_commitment_text(current)
+        statement = commitment_text.strip()
+        affect_statement = affect_text.strip()
+        if (
+            (affect_text != event.content or commitment_text != event.content)
+            and not MemoryPolicy().evaluate_explicit_memory(event.content).allowed
+        ):
+            # Preserve policy rejection when the omitted text contains unsafe content.
+            statement = affect_statement = event.content.strip()
+
         candidates: list[MemoryCandidate] = []
-        if any(marker in event.content.lower() for marker in _NEGATIVE_HIGH_AROUSAL):
+        if any(match["negation"] is None for match in _HIGH_AROUSAL_MENTION.finditer(affect_text)):
             affect = AffectSignal(
                 valence=-0.8,
                 arousal=0.85,
@@ -77,7 +190,7 @@ class HeuristicExtractor:
             candidates.append(
                 self._candidate(
                     event,
-                    statement=event.content.strip(),
+                    statement=affect_statement,
                     layer=MemoryLayer.WORKING,
                     kind="current_affect",
                     utility="medium",
@@ -88,16 +201,16 @@ class HeuristicExtractor:
                     + timedelta(hours=self.working_memory_ttl_hours),
                 )
             )
-        if any(marker in event.content for marker in _BOUNDED_EVENT_MARKERS) and any(
-            marker in event.content for marker in _TIME_MARKERS
+        if any(marker in commitment_text for marker in _BOUNDED_EVENT_MARKERS) and any(
+            marker in commitment_text for marker in _TIME_MARKERS
         ):
             candidates.append(
                 self._candidate(
                     event,
-                    statement=event.content.strip(),
+                    statement=statement,
                     layer=MemoryLayer.EPISODIC,
                     kind="bounded_commitment",
-                    utility="high",
+                    utility="high" if _EXPLICIT_EVENT_PRIORITY.search(commitment_text) else "medium",
                     durability="uncertain",
                     confidence=0.85,
                     expires_at=event.occurred_at + EPISODIC_TTL,
@@ -150,7 +263,7 @@ class Consolidator:
     async def process(self, repository, job: EventJob) -> list[str]:
         if explicitly_opts_out(job.event):
             return []
-        extracted = await asyncio.to_thread(self.extractor.extract, job.event)
+        extracted = await extract_candidates(self.extractor, job.event)
         candidates: list[MemoryCandidate] = []
         decisions: list[CandidateDecision] = []
         for candidate in extracted:
@@ -161,6 +274,12 @@ class Consolidator:
                 layer=candidate.proposed_layer.value,
             ).inc()
             if decision.allowed:
+                if (
+                    candidate.proposed_layer is MemoryLayer.EPISODIC
+                    and candidate.valid_from is not None
+                    and candidate.valid_from > job.event.occurred_at
+                ):
+                    candidate = candidate.model_copy(update={"valid_from": job.event.occurred_at})
                 candidates.append(candidate)
                 outcome = "quarantined" if self.write_status == "quarantined" else "stored"
                 reason = "policy_allowed"
@@ -188,26 +307,48 @@ class HybridExtractor:
         self.extractors = extractors
 
     def extract(self, event: InteractionEvent) -> list[MemoryCandidate]:
-        unique: dict[tuple[MemoryLayer, str], MemoryCandidate] = {}
-        succeeded = False
-        last_error: Exception | None = None
+        results = []
         for extractor in self.extractors:
             try:
-                candidates = extractor.extract(event)
+                results.append(extractor.extract(event))
             except Exception as exc:  # noqa: BLE001 - one extractor must not erase another
-                last_error = exc
+                results.append(exc)
+        return self._merge(results)
+
+    async def extract_async(self, event: InteractionEvent) -> list[MemoryCandidate]:
+        results = []
+        for extractor in self.extractors:
+            try:
+                results.append(await extract_candidates(extractor, event))
+            except Exception as exc:  # noqa: BLE001 - one extractor must not erase another
+                results.append(exc)
+        return self._merge(results)
+
+    def _merge(self, results: list[list[MemoryCandidate] | Exception]) -> list[MemoryCandidate]:
+        unique: dict[tuple[MemoryLayer, str], MemoryCandidate] = {}
+        last_error: Exception | None = None
+        for extractor, result in zip(self.extractors, results, strict=True):
+            if isinstance(result, Exception):
+                last_error = result
                 _LOG.warning(
                     "memory extractor failed",
-                    extra={"extractor": type(extractor).__name__, "error": type(exc).__name__},
+                    extra={"extractor": type(extractor).__name__, "error": type(result).__name__},
                 )
                 continue
-            succeeded = True
-            for candidate in candidates:
+            for candidate in result:
                 key = (candidate.proposed_layer, " ".join(candidate.statement.lower().split()))
-                # The worker supplies its deterministic extractor first.
-                unique.setdefault(key, candidate)
-        if not succeeded and last_error is not None:
+                preferred = unique.get(key)
+                if preferred is None:
+                    unique[key] = candidate
+                    continue
+                # Keep the deterministic evidence ranked first and apply all safety signals.
+                sensitivity = max(preferred.sensitivity, candidate.sensitivity, key=_SENSITIVITY_ORDER.index)
+                flags = list(dict.fromkeys(preferred.poisoning_flags + candidate.poisoning_flags))[:8]
+                unique[key] = preferred.model_copy(update={"sensitivity": sensitivity, "poisoning_flags": flags})
+        if not unique and last_error is not None:
+            _HYBRID_EXTRACTIONS.labels(outcome="failed").inc()
             raise last_error
+        _HYBRID_EXTRACTIONS.labels(outcome="degraded" if last_error is not None else "complete").inc()
         return list(unique.values())
 
     def close(self) -> None:
@@ -215,4 +356,26 @@ class HybridExtractor:
             close = getattr(extractor, "close", None)
             if close is not None:
                 close()
+
+    async def aclose(self) -> None:
+        for extractor in self.extractors:
+            await close_extractor(extractor)
+
+
+async def extract_candidates(extractor, event: InteractionEvent, **options) -> list[MemoryCandidate]:
+    if isinstance(extractor, AsyncOpenAICompatibleExtractor):
+        return await extractor.extract(event, **options)
+    if isinstance(extractor, HybridExtractor):
+        return await extractor.extract_async(event)
+    return await asyncio.to_thread(extractor.extract, event, **options)
+
+
+async def close_extractor(extractor) -> None:
+    aclose = getattr(extractor, "aclose", None)
+    if aclose is not None:
+        await aclose()
+    else:
+        close = getattr(extractor, "close", None)
+        if close is not None:
+            close()
 

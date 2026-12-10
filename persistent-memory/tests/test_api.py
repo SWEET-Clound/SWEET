@@ -182,6 +182,10 @@ async def test_empty_supporting_events_preserve_legacy_command_hash() -> None:
             "thread_id": "thread-a", "source": "user", "content": "hello",
             "occurred_at": datetime.now(UTC).isoformat(),
         }),
+        ("/v1/memory/events:prohibited", {
+            "thread_id": "thread-a", "source": "user", "content": "hello",
+            "occurred_at": datetime.now(UTC).isoformat(),
+        }),
         ("/v1/memory/commands", {
             "action": "remember", "statement": "confirmed",
             "source_event_id": "00000000-0000-0000-0000-000000000001",
@@ -228,7 +232,8 @@ async def test_consolidation_preview_checks_review_and_distinct_sources(auth, id
 
 
 @pytest.mark.asyncio
-async def test_consolidation_preview_returns_503_on_oversized_model_response(monkeypatch) -> None:
+@pytest.mark.parametrize("retry_after", [None, "1800"])
+async def test_consolidation_preview_returns_503_with_gateway_retry_hint(monkeypatch, retry_after) -> None:
     monkeypatch.setattr("memory_system.llm._MAX_RESPONSE_BYTES", 16)
     ids = [str(UUID(int=1)), str(UUID(int=2))]
     attempts = []
@@ -246,11 +251,13 @@ async def test_consolidation_preview_returns_503_on_oversized_model_response(mon
         async def consume_consolidation_quota(self, scope, limit):
             pass
 
-    def oversized(request):
+    def gateway(request):
         attempts.append(request)
+        if retry_after is not None:
+            return httpx.Response(429, headers={"Retry-After": retry_after}, text="private-gateway-response")
         return httpx.Response(200, content=b"x" * 17)
 
-    with httpx.Client(transport=httpx.MockTransport(oversized)) as model_client:
+    with httpx.Client(transport=httpx.MockTransport(gateway)) as model_client:
         extractor = OpenAICompatibleExtractor(
             "http://model.test/v1", "summarizer", None, client=model_client
         )
@@ -260,6 +267,7 @@ async def test_consolidation_preview_returns_503_on_oversized_model_response(mon
             response = await client.post("/v1/memory/consolidations:preview", json={"event_ids": ids})
     assert response.status_code == 503
     assert response.json() == {"code": "consolidation_unavailable"}
+    assert response.headers.get("Retry-After") == retry_after
     assert len(attempts) == 1
 
 

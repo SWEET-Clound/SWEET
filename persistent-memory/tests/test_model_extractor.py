@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import UTC, datetime
 
@@ -5,7 +6,12 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from memory_system.llm import ModelResponseTooLarge, OpenAICompatibleExtractor
+from memory_system.llm import (
+    AsyncOpenAICompatibleExtractor,
+    ExtractionResponse,
+    ModelResponseTooLarge,
+    OpenAICompatibleExtractor,
+)
 from memory_system.models import EventSource, InteractionEvent, MemoryCandidate, MemoryLayer
 
 
@@ -20,6 +26,48 @@ def _event() -> InteractionEvent:
         content="请记住我喜欢简洁回答",
         occurred_at=datetime.now(UTC),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["extract", "consolidate", "conflict"])
+async def test_async_chat_closes_overdue_response_and_recovers(operation: str) -> None:
+    class SlowStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b'{"choices":'
+            await asyncio.sleep(1)
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = SlowStream()
+    requests = []
+    event = _event()
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return httpx.Response(200, stream=stream)
+        content = '{"classification":"contradictory"}' if operation == "conflict" else '{"candidates":[]}'
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    async def invoke(extractor):
+        if operation == "conflict":
+            return (await extractor.assess_conflict(("使用深色主题", "使用浅色主题"))).classification
+        prompt = "Combine memories" if operation == "consolidate" else None
+        return await extractor.extract(event, system_prompt=prompt)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), timeout=1) as client:
+        extractor = AsyncOpenAICompatibleExtractor(
+            "http://model.test/v1", "extractor", None, timeout_seconds=0.02, max_attempts=1, client=client,
+        )
+        with pytest.raises(httpx.ReadTimeout, match="exceeded its time limit"):
+            await invoke(extractor)
+        assert stream.closed
+        expected = "contradictory" if operation == "conflict" else []
+        assert await invoke(extractor) == expected
+        assert requests[0] == requests[1]
 
 
 @pytest.mark.parametrize(
@@ -47,6 +95,15 @@ def test_model_request_contains_only_extraction_inputs() -> None:
     def inspect_request(request):
         system, user = json.loads(request.content)["messages"]
         assert "Do not propose L4." in system["content"]
+        schema = json.JSONDecoder().raw_decode(
+            system["content"].split("Output must conform to this JSON Schema:\n")[1],
+        )[0]
+        assert schema["$defs"]["MemoryCandidate"]["properties"]["future_utility"]["enum"] == [
+            "low", "medium", "high",
+        ]
+        assert "arousal" in schema["$defs"]["AffectSignal"]["required"]
+        assert "L1 retention must not exceed 12 hours" in system["content"]
+        assert "L2 retention must not exceed 180 days" in system["content"]
         assert json.loads(user["content"]) == {
             "source": "user",
             "content": event.content,
@@ -55,7 +112,9 @@ def test_model_request_contains_only_extraction_inputs() -> None:
         return httpx.Response(200, json=_empty_response())
 
     with httpx.Client(transport=httpx.MockTransport(inspect_request)) as client:
-        extractor = OpenAICompatibleExtractor("http://model.test/v1", "extractor", None, client=client)
+        extractor = OpenAICompatibleExtractor(
+            "http://model.test/v1", "extractor", None, client=client, working_memory_ttl_hours=12,
+        )
         assert extractor.extract(event) == []
 
 
@@ -65,6 +124,25 @@ def _empty_response() -> dict:
             {"message": {"content": json.dumps({"candidates": []})}}
         ]
     }
+
+
+@pytest.mark.parametrize("runtime_override", [False, True])
+@pytest.mark.parametrize("prompt", ["Custom extraction task", "Propose L2 summaries", "Propose L4 procedures"])
+def test_custom_prompts_always_receive_actual_response_schema(prompt, runtime_override):
+    def inspect(request):
+        instruction = json.loads(request.content)["messages"][0]["content"]
+        marker = "\nOutput must conform to this JSON Schema:\n"
+        assert instruction.startswith(prompt)
+        assert instruction.count(marker) == 1
+        assert json.loads(instruction.split(marker)[1]) == ExtractionResponse.model_json_schema()
+        return httpx.Response(200, json=_empty_response())
+
+    with httpx.Client(transport=httpx.MockTransport(inspect)) as http:
+        extractor = OpenAICompatibleExtractor(
+            "http://model.test/v1", "model", None, client=http,
+            **({} if runtime_override else {"system_prompt": prompt}),
+        )
+        assert extractor.extract(_event(), **({"system_prompt": prompt} if runtime_override else {})) == []
 
 
 def test_oversized_model_response_is_not_retried(monkeypatch) -> None:
@@ -174,7 +252,10 @@ def test_candidate_rejects_invalid_governance_metadata(field, value) -> None:
     assert exc.value.errors()[0]["loc"][0] == field
 
 
-def test_model_extractor_retries_retryable_status_then_succeeds() -> None:
+@pytest.mark.parametrize(("retry_after", "delay"), [
+    (None, 0.25), ("2", 2), ("invalid", 0.25), ("Fri, 31 Dec 1999 23:59:59 GMT", 0),
+])
+def test_model_extractor_retries_retryable_status_then_succeeds(retry_after, delay) -> None:
     calls = 0
     delays: list[float] = []
 
@@ -182,7 +263,7 @@ def test_model_extractor_retries_retryable_status_then_succeeds() -> None:
         nonlocal calls
         calls += 1
         if calls == 1:
-            return httpx.Response(503)
+            return httpx.Response(503, headers={"Retry-After": retry_after} if retry_after is not None else None)
         return httpx.Response(200, json=_empty_response())
 
     extractor = OpenAICompatibleExtractor(
@@ -196,7 +277,7 @@ def test_model_extractor_retries_retryable_status_then_succeeds() -> None:
 
     assert extractor.extract(_event()) == []
     assert calls == 2
-    assert delays == [0.25]
+    assert delays == [delay]
 
 
 def test_model_extractor_does_not_retry_non_retryable_4xx() -> None:

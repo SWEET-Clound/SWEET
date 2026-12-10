@@ -1,9 +1,14 @@
+import asyncio
 import base64
 import json
+import ssl
 from datetime import UTC, datetime, timedelta
 from email.message import Message
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
+from ipaddress import ip_address
 from pathlib import Path
+from threading import Thread
 from urllib.request import HTTPSHandler
 from urllib.response import addinfourl
 from uuid import uuid4
@@ -12,6 +17,8 @@ import jwt
 import pytest
 from alembic import command
 from alembic.config import Config
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
 from pydantic import SecretStr
@@ -63,6 +70,41 @@ def test_production_database_requires_full_tls_verification(sslmode: str) -> Non
             Settings(**options)
 
 
+@pytest.mark.parametrize(
+    ("environment", "url", "allowed"),
+    [
+        ("production", None, True),
+        ("production", "", True),
+        ("production", "https://gateway.test:8443/v1", True),
+        ("production", "http://gateway.test/v1", False),
+        ("production", "https:///v1", False),
+        ("production", "https://gateway.test:bad/v1", False),
+        ("production", "https://role:synthetic-secret@gateway.test/v1", False),
+        ("production", "https://gateway.test/v1?token=synthetic-secret", False),
+        ("production", "https://gateway.test/v1#synthetic-secret", False),
+        ("development", "http://127.0.0.1:8000/v1", True),
+    ],
+)
+def test_model_gateway_transport_settings(environment, url, allowed) -> None:
+    options = {
+        "_env_file": None,
+        "environment": environment,
+        "database_url": "postgresql+psycopg://db.test/memory?sslmode=verify-full",
+        "jwt_issuer": "issuer",
+        "jwt_audience": "memory-api",
+        "jwks_url": "https://issuer.test/jwks",
+        "event_encryption_key": base64.b64encode(bytes(32)).decode(),
+        "model_base_url": url,
+        "rerank_model": "eval-reranker" if url else None,
+    }
+    if allowed:
+        assert Settings(**options).model_base_url == url
+    else:
+        with pytest.raises(ValueError, match="MEMORY_MODEL_BASE_URL must be an HTTPS base URL") as error:
+            Settings(**options)
+        assert "synthetic-secret" not in str(error.value)
+
+
 @pytest.mark.parametrize("key", [None, "", "not-base64"])
 def test_production_rejects_missing_or_invalid_event_encryption_key(key: str | None) -> None:
     with pytest.raises(ValueError, match="MEMORY_EVENT_ENCRYPTION_KEY|event encryption key"):
@@ -102,6 +144,9 @@ def test_production_loads_mounted_event_keys(tmp_path: Path, monkeypatch) -> Non
     assert cipher.decrypt(event_id, old_payload) == {"content": "旧正文", "metadata": {}}
     with pytest.raises(ValueError, match="configure only one"):
         settings.model_copy(update={"event_encryption_key": SecretStr(primary)}).build_event_cipher()
+    fallback_path.write_text(primary + "\n", encoding="ascii")
+    with pytest.raises(ValueError, match="primary and fallback event encryption keys must differ"):
+        settings.build_event_cipher()
     fallback_path.unlink()
     with pytest.raises(ValueError, match="cannot read MEMORY_EVENT_ENCRYPTION_FALLBACK_KEY_FILE"):
         settings.build_event_cipher()
@@ -161,6 +206,13 @@ async def test_production_jwks_verifies_signature_and_audience(monkeypatch) -> N
             await authenticator.authenticate_token(invalid)
         assert exc.value.status_code == 401
 
+    jwk["alg"] = "RS384"
+    assert authenticator.jwks.jwk_set_cache is not None
+    authenticator.jwks.jwk_set_cache.put(None)
+    with pytest.raises(HTTPException) as exc:
+        await authenticator.authenticate_token(token(trusted))
+    assert exc.value.status_code == 401
+
     def unavailable():
         raise jwt.exceptions.PyJWKClientConnectionError("test connection failure")
 
@@ -171,6 +223,91 @@ async def test_production_jwks_verifies_signature_and_audience(monkeypatch) -> N
         await authenticator.authenticate_token(token(trusted))
     assert exc.value.status_code == 503
     assert exc.value.detail == "jwks_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_production_jwks_rotates_over_verified_https(tmp_path, monkeypatch) -> None:
+    keys = {kid: rsa.generate_private_key(public_exponent=65537, key_size=2048) for kid in ("old", "new")}
+    published = ["old"]
+    requests = []
+    now = datetime.now(UTC)
+    elapsed = 0.0
+
+    class RefreshClock:
+        @staticmethod
+        def monotonic():
+            return elapsed
+
+    monkeypatch.setattr(jwt.jwks_client, "time", RefreshClock)
+    tls_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "test JWKS")])
+    certificate = (
+        x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(tls_key.public_key())
+        .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(hours=1))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), critical=False)
+        .sign(tls_key, hashes.SHA256())
+    )
+    cert_path, key_path = tmp_path / "cert.pem", tmp_path / "key.pem"
+    cert_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(tls_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ))
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(cert_path, key_path)
+
+    class Issuer(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            requests.append(self.path)
+            jwks = [json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(keys[kid].public_key()))
+                    | {"kid": kid, "use": "sig", "alg": "RS256"} for kid in published]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"keys": jwks}).encode())
+
+    claims = {"iss": "test-issuer", "aud": "memory-api", "exp": now + timedelta(minutes=5),
+              "tenant_id": "tenant", "user_id": "user", "agent_id": "agent"}
+
+    def token(kid):
+        return jwt.encode(claims, keys[kid], algorithm="RS256", headers={"kid": kid})
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Issuer) as server:
+        server.socket = server_context.wrap_socket(server.socket, server_side=True)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            auth = JwtAuthenticator("test-issuer", "memory-api", f"https://127.0.0.1:{server.server_port}/jwks")
+            assert auth.jwks is not None
+            auth.jwks.ssl_context = ssl.create_default_context(cafile=str(cert_path))
+            invalid = jwt.encode(claims, keys["old"], algorithm="RS384", headers={"kid": "old"})
+            missing_kid = jwt.encode(claims, keys["old"], algorithm="RS256")
+            for malformed in (invalid, missing_kid):
+                with pytest.raises(HTTPException) as exc:
+                    await auth.authenticate_token(malformed)
+                assert exc.value.status_code == 401
+            assert requests == []
+
+            assert (await auth.authenticate_token(token("old"))).user_id == "user"
+            assert (await auth.authenticate_token(token("old"))).user_id == "user"
+            assert requests == ["/jwks"]
+            published[:] = ["new"]
+            with pytest.raises(HTTPException) as exc:
+                await auth.authenticate_token(token("new"))
+            assert exc.value.status_code == 401
+            assert requests == ["/jwks"]
+            elapsed = 31.0
+            assert (await auth.authenticate_token(token("new"))).user_id == "user"
+            assert requests == ["/jwks", "/jwks"]
+            with pytest.raises(HTTPException) as exc:
+                await auth.authenticate_token(token("old"))
+            assert exc.value.status_code == 401
+        finally:
+            await asyncio.to_thread(server.shutdown)
+            thread.join()
 
 
 @pytest.mark.asyncio

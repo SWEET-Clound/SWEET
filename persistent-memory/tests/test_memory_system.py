@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import UTC, datetime
 
@@ -15,7 +16,7 @@ from memory_system.models import (
 )
 from memory_system.policy import MemoryPolicy, is_memory_opt_out
 from memory_system.rerank import RerankClient
-from memory_system.retrieval import pack_context
+from memory_system.retrieval import build_token_counter, pack_context, render_data_only
 from memory_system.system import MemoryPolicyRejected, MemorySystem
 
 
@@ -49,6 +50,7 @@ class StubRepository:
     async def record_recall_diagnostic(self, *args, **kwargs):
         self.diagnostics.append(args)
         self.reinforced.append(kwargs.get("reinforced_memory_ids", []))
+        return args[5]
 
 
 @pytest.mark.asyncio
@@ -164,7 +166,7 @@ async def test_query_match_is_packed_before_core_profile_without_duplicates(budg
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("indexes", "expected"),
-    [([1, 0], [3, 2, 1]), ([1, 1], [1, 2, 3]), (None, [1, 2, 3])],
+    [([1, 0], [3, 2, 1]), ([1, 1], [1, 2, 3]), (None, [1, 2, 3]), ("slow", [1, 2, 3])],
 )
 async def test_reranking_only_reorders_eligible_slots(indexes, expected) -> None:
     candidates = [
@@ -182,6 +184,19 @@ async def test_reranking_only_reorders_eligible_slots(indexes, expected) -> None
         for i in (1, 2, 3)
     ]
 
+    class SlowStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b'{"results":'
+            await asyncio.sleep(0.1)
+            yield b'[{"index":1},{"index":0}]}'
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = SlowStream()
+
     def handle(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/rerank"
         assert json.loads(request.content) == {
@@ -189,10 +204,14 @@ async def test_reranking_only_reorders_eligible_slots(indexes, expected) -> None
         }
         if indexes is None:
             return httpx.Response(200, content=b" " * (64 * 1024 + 1))
+        if indexes == "slow":
+            return httpx.Response(200, stream=stream)
         return httpx.Response(200, json={"results": [{"index": i} for i in indexes]})
 
     transport = httpx.MockTransport(handle)
-    async with httpx.AsyncClient(base_url="http://test/v1/", transport=transport) as http:
+    async with httpx.AsyncClient(
+        base_url="http://test/v1/", transport=transport, timeout=0.02,
+    ) as http:
         system = MemorySystem(
             StubRepository(candidates), MemoryPolicy(), 2048,
             rerank_client=RerankClient(http, "test-ranker"),
@@ -206,6 +225,8 @@ async def test_reranking_only_reorders_eligible_slots(indexes, expected) -> None
         )
 
     assert [item.statement for item in result.items] == [f"事项 {i}" for i in expected]
+    if indexes == "slow":
+        assert stream.closed
 
 
 def test_oversized_candidate_does_not_starve_smaller_memories() -> None:
@@ -229,6 +250,46 @@ def test_oversized_candidate_does_not_starve_smaller_memories() -> None:
 
     assert selected == [small]
     assert truncated is True
+
+
+@pytest.mark.asyncio
+async def test_configured_token_counter_budgets_complete_rendered_context(monkeypatch) -> None:
+    tiktoken = pytest.importorskip("tiktoken")
+    tokenizer = tiktoken.Encoding(
+        name="offline_test", pat_str=r"(?s).+", special_tokens={"<|endoftext|>": 257},
+        mergeable_ranks={bytes([value]): value for value in range(256)} | {b"\xe4\xba": 256},
+    )
+    monkeypatch.setattr(tiktoken, "get_encoding", {"offline_test": tokenizer}.__getitem__)
+    small = MemoryContextItem(
+        memory_id="00000000-0000-0000-0000-000000000001",
+        statement="交付安排 📅 <明天> & <|endoftext|>",
+        layer=MemoryLayer.SEMANTIC,
+        valid_from=None, valid_to=None, confidence=1, source_event_ids=[],
+    )
+    large = small.model_copy(update={
+        "memory_id": "00000000-0000-0000-0000-000000000002",
+        "statement": small.statement * 50,
+    })
+    scope = MemoryScope(tenant_id="tenant-a", user_id="user-a", agent_id="agent-a")
+    render = render_data_only([small])
+    budget = len(tokenizer.encode_ordinary(render))
+    assert budget < len(tokenizer.encode_ordinary(render_data_only([large])))
+    now = datetime.now(UTC)
+    system = MemorySystem(
+        StubRepository(profile_candidates=[large, small]), MemoryPolicy(), max_context_tokens=512,
+        count_context_tokens=build_token_counter("offline_test"),
+    )
+    request = RecallRequest(
+        **scope.model_dump(), thread_id="thread-a", query="交付安排",
+        purpose="task", token_budget=budget, now=now,
+    )
+    for delta, expected in ((0, [small]), (-1, [])):
+        limit = budget + delta
+        context = await system.build_context(request.model_copy(update={"token_budget": limit}))
+        profile = await system.build_profile(scope, "task", limit, now)
+        for result in (context, profile):
+            assert result.items == expected and result.truncated
+            assert len(tokenizer.encode_ordinary(result.rendered_text)) <= limit
 
 
 @pytest.mark.asyncio

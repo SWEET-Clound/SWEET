@@ -5,11 +5,12 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from time import perf_counter
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import jwt
+import structlog
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
@@ -26,7 +27,10 @@ from memory_system.models import (
     AuditEntry,
     BackgroundConsolidationConfirmation,
     BackgroundConsolidationConsent,
+    BackgroundConsolidationDraftEdit,
     BackgroundConsolidationDraftPage,
+    CancelEpisodeCommand,
+    CancelEpisodeRequest,
     CandidateDecisionAudit,
     CommandRequest,
     ConsolidationRequest,
@@ -37,12 +41,15 @@ from memory_system.models import (
     DeletionStatus,
     DoNotRememberCommand,
     DoNotRememberRequest,
+    EpisodeLookupRequest,
     EventProcessingStatus,
     EventRequest,
     ForgetCommand,
     ForgetRequest,
     Identity,
     MemoryCandidate,
+    MemoryConflictAssessment,
+    MemoryContextItem,
     MemoryLayer,
     MemoryListQuery,
     MemoryReviewReceipt,
@@ -65,10 +72,22 @@ from memory_system.postgres import (
     MemorySourcesChanged,
     NotFoundError,
     RateLimitExceeded,
+    ReadOnlyDatabase,
+    UnsafeAPIDatabaseRole,
 )
-from memory_system.system import ConsolidationUnavailable, MemoryPolicyRejected, MemorySystem
+from memory_system.system import (
+    ConflictAssessmentUnavailable,
+    ConsolidationUnavailable,
+    MemoryPolicyRejected,
+    MemorySystem,
+)
+from memory_system.tracing import request_trace, use_span_tracer
+
+if TYPE_CHECKING:
+    from opentelemetry.trace import Tracer
 
 _BEARER = HTTPBearer(auto_error=True)
+_LOG = structlog.get_logger(__name__)
 _HTTP_REQUESTS = Counter(
     "memory_http_requests_total",
     "Memory API requests",
@@ -129,11 +148,18 @@ class JwtAuthenticator:
                 )
             else:
                 assert self.jwks is not None
-                signing_key = await asyncio.to_thread(self.jwks.get_signing_key_from_jwt, token)
+                header = jwt.decode_complete(token, options={"verify_signature": False})["header"]
+                algorithm = header.get("alg")
+                key_id = header.get("kid")
+                if algorithm not in ("RS256", "ES256") or not isinstance(key_id, str) or not key_id:
+                    raise jwt.InvalidTokenError("unsupported token header")
+                signing_key = await asyncio.to_thread(self.jwks.get_signing_key, key_id)
+                if signing_key.algorithm_name != algorithm:
+                    raise jwt.InvalidTokenError("token and key algorithms differ")
                 claims = jwt.decode(
                     token,
                     signing_key.key,
-                    algorithms=["RS256", "ES256"],
+                    algorithms=[algorithm],
                     issuer=self.issuer,
                     audience=self.audience,
                     options={"require": ["exp", "iss", "aud"]},
@@ -166,6 +192,9 @@ def create_app(
     system: MemorySystem,
     authenticate: JwtAuthenticator,
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]],
+    *,
+    forward_tracestate: bool = False,
+    span_tracer: "Tracer | None" = None,
 ) -> FastAPI:
     app = FastAPI(title="Persistent Memory", version="1", lifespan=lifespan)
 
@@ -179,19 +208,32 @@ def create_app(
     @app.middleware("http")
     async def diagnostics_header(request: Request, call_next):
         started = perf_counter()
-        try:
-            response = await call_next(request)
-        finally:
-            route = request.scope.get("route")
-            path = route.path if route is not None else "unmatched"
-            _HTTP_DURATION.labels(path=path).observe(perf_counter() - started)
-        _HTTP_REQUESTS.labels(
-            method=request.method if request.method in {
-                "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT"
-            } else "OTHER",
-            path=path,
-            status=str(response.status_code),
-        ).inc()
+        method = request.method if request.method in {
+            "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT"
+        } else "OTHER"
+        code = 500
+        tracestate = ",".join(request.headers.getlist("tracestate")) if forward_tracestate else None
+        with use_span_tracer(span_tracer), request_trace(
+            request.headers.get("traceparent"), tracestate, operation="memory.api",
+        ) as trace:
+            try:
+                response = await call_next(request)
+                code = response.status_code
+                response.headers["traceparent"] = trace.header
+            finally:
+                route = request.scope.get("route")
+                path = route.path if route is not None else "unmatched"
+                if trace.span is not None:
+                    trace.span.set_attributes({
+                        "http.request.method": method, "http.route": path, "http.response.status_code": code,
+                    })
+                    if code >= 500:
+                        trace.mark_error()
+                elapsed = perf_counter() - started
+                _HTTP_DURATION.labels(path=path).observe(elapsed)
+                _HTTP_REQUESTS.labels(method=method, path=path, status=str(code)).inc()
+                _LOG.info("memory_http_request", method=method, path=path, status=code,
+                          duration_seconds=elapsed, trace_id=trace.trace_id, span_id=trace.span_id)
         if "X-Memory-Diagnostics-Id" not in response.headers:
             response.headers["X-Memory-Diagnostics-Id"] = str(uuid4())
         return response
@@ -229,8 +271,10 @@ def create_app(
         return JSONResponse(status_code=422, content={"code": exc.reason})
 
     @app.exception_handler(ConsolidationUnavailable)
-    async def consolidation_unavailable(_: Request, __: ConsolidationUnavailable) -> JSONResponse:
-        return JSONResponse(status_code=503, content={"code": "consolidation_unavailable"})
+    async def consolidation_unavailable(_: Request, exc: ConsolidationUnavailable) -> JSONResponse:
+        headers = {"Retry-After": str(exc.retry_after_seconds)} if exc.retry_after_seconds is not None else None
+        code = "conflict_assessment_unavailable" if isinstance(exc, ConflictAssessmentUnavailable) else "consolidation_unavailable"
+        return JSONResponse(status_code=503, content={"code": code}, headers=headers)
 
     @app.exception_handler(RateLimitExceeded)
     async def write_rate_limited(_: Request, exc: RateLimitExceeded) -> JSONResponse:
@@ -246,9 +290,11 @@ def create_app(
         )
 
     @app.exception_handler(SQLAlchemyError)
+    @app.exception_handler(ReadOnlyDatabase)
+    @app.exception_handler(UnsafeAPIDatabaseRole)
     @app.exception_handler(EventPayloadUnreadable)
     async def database_unavailable(
-        _: Request, __: SQLAlchemyError | EventPayloadUnreadable
+        _: Request, __: SQLAlchemyError | EventPayloadUnreadable | ReadOnlyDatabase | UnsafeAPIDatabaseRole
     ) -> JSONResponse:
         return JSONResponse(status_code=503, content={"code": "memory_unavailable"})
 
@@ -264,6 +310,14 @@ def create_app(
             content=receipt.model_dump(mode="json"),
         )
 
+    @app.post("/v1/memory/events:prohibited")
+    async def record_prohibited_event(
+        body: EventRequest,
+        identity: Annotated[Identity, Depends(require_memory_writer)],
+        idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=200)],
+    ) -> JSONResponse:
+        return await record_event(body.model_copy(update={"prohibit_memory": True}), identity, idempotency_key)
+
     @app.post("/v1/memory/context:build")
     async def build_context(
         body: RecallRequestBody,
@@ -277,6 +331,7 @@ def create_app(
                 **identity.scope().model_dump(),
                 thread_id=body.thread_id,
                 query=body.query,
+                subject_key=body.subject_key,
                 purpose=body.purpose,
                 token_budget=body.token_budget,
                 now=body.request_time,
@@ -284,6 +339,15 @@ def create_app(
         )
         response.headers["X-Memory-Diagnostics-Id"] = context.diagnostics_id
         return context
+
+    @app.post("/v1/memory/episodes:lookup", response_model=list[MemoryContextItem])
+    async def lookup_episodes(
+        body: EpisodeLookupRequest,
+        identity: Annotated[Identity, Depends(require_memory_writer)],
+    ) -> list[MemoryContextItem]:
+        if "task" not in identity.allowed_purposes:
+            raise HTTPException(status_code=403, detail="purpose_not_allowed")
+        return await system.lookup_episodes(identity.scope(), body.query, datetime.now(UTC), limit=body.limit)
 
     @app.get("/v1/memory/consolidations/background", response_model=BackgroundConsolidationDraftPage)
     async def list_background_consolidation_drafts(
@@ -295,6 +359,21 @@ def create_app(
             raise HTTPException(status_code=403, detail="purpose_not_allowed")
         return await system.repository.list_background_consolidation_drafts(
             identity.scope(), cursor=cursor or "", limit=limit
+        )
+
+    @app.patch("/v1/memory/consolidations/background/{source_digest}", response_model=MemoryCandidate)
+    async def edit_background_consolidation_draft(
+        source_digest: Annotated[str, Path(pattern=r"^[0-9a-f]{64}$")],
+        body: BackgroundConsolidationDraftEdit,
+        identity: Annotated[Identity, Depends(require_memory_writer)],
+    ):
+        if "review" not in identity.allowed_purposes:
+            raise HTTPException(status_code=403, detail="purpose_not_allowed")
+        decision = system.policy.evaluate_explicit_memory(body.statement)
+        if not decision.allowed:
+            raise MemoryPolicyRejected(decision.reason or "policy_rejected")
+        return await system.repository.edit_background_consolidation_draft(
+            identity.scope(), source_digest, body.ordinal, body.draft, body.statement
         )
 
     @app.delete("/v1/memory/consolidations/background/{source_digest}", status_code=204)
@@ -436,6 +515,8 @@ def create_app(
             if "review" not in identity.allowed_purposes:
                 raise HTTPException(status_code=403, detail="purpose_not_allowed")
             command = CorrectProcedureCommand(scope=scope, **body.model_dump())
+        elif isinstance(body, CancelEpisodeRequest):
+            command = CancelEpisodeCommand(scope=scope, **body.model_dump())
         elif isinstance(body, ForgetRequest):
             command = ForgetCommand(scope=scope, **body.model_dump())
         elif isinstance(body, DoNotRememberRequest):
@@ -445,8 +526,10 @@ def create_app(
         excluded = {"scope"}
         if isinstance(command, RememberCommand | RememberProcedureCommand) and not command.supporting_event_ids:
             excluded.add("supporting_event_ids")
-        if isinstance(command, RememberCommand) and command.expires_at is None:
+        if isinstance(command, RememberCommand | CorrectCommand) and command.expires_at is None:
             excluded.add("expires_at")
+        if isinstance(command, RememberCommand) and command.subject_key is None:
+            excluded.add("subject_key")
         payload_hash = hashlib.sha256(command.model_dump_json(exclude=excluded).encode()).hexdigest()
         receipt = await system.execute_command_idempotent(
             command, idempotency_key, payload_hash
@@ -507,6 +590,15 @@ def create_app(
         return await system.review_memory(
             identity.scope(), str(memory_id), body.decision
         )
+
+    @app.post("/v1/memory/items/{memory_id}/conflicts/{other_id}:assess", response_model=MemoryConflictAssessment)
+    async def assess_memory_conflict(
+        memory_id: UUID, other_id: UUID,
+        identity: Annotated[Identity, Depends(authenticate)],
+    ) -> MemoryConflictAssessment:
+        if "review" not in identity.allowed_purposes:
+            raise HTTPException(status_code=403, detail="purpose_not_allowed")
+        return await system.assess_conflict(identity.scope(), str(memory_id), str(other_id))
 
     @app.put("/v1/memory/items/{memory_id}/conflicts/{other_id}/coexistence", status_code=204)
     async def resolve_memory_conflict_as_coexisting(

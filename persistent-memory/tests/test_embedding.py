@@ -1,10 +1,58 @@
+import asyncio
 import json
 import math
 
 import httpx
 import pytest
 
-from memory_system.embedding import EmbeddingClient
+from memory_system.embedding import EmbeddingClient, QueryEmbeddingClient
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True], ids=["query", "backfill"])
+async def test_async_embedding_closes_an_overdue_response_and_accepts_the_next_request(batch: bool) -> None:
+    class SlowStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b'{"data":'
+            await asyncio.sleep(1)
+            yield b'[{"index":0,"embedding":[3,4]}]}'
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = SlowStream()
+
+    def handle(request):
+        assert request.url.path == "/v1/embeddings"
+        payload = json.loads(request.content)
+        assert payload["model"] == "test-model"
+        if payload["input"] == (["甲", "丙"] if batch else ["甲"]):
+            return httpx.Response(200, stream=stream)
+        if batch:
+            assert payload["input"] == ["乙", "丁"]
+            return httpx.Response(200, json={"data": [
+                {"index": 1, "embedding": [1, 0]},
+                {"index": 0, "embedding": [0, 2]},
+            ]})
+        assert payload["input"] == ["乙"]
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [3, 4]}]})
+
+    async with httpx.AsyncClient(
+        base_url="http://test/v1/", transport=httpx.MockTransport(handle), timeout=0.02,
+    ) as http:
+        client = QueryEmbeddingClient(http, "test-model", 2)
+        with pytest.raises(httpx.ReadTimeout, match="exceeded its time limit"):
+            if batch:
+                await client.embed_batch(["甲", "丙"])
+            else:
+                await client.embed("甲")
+        assert stream.closed
+        if batch:
+            assert await client.embed_batch(["乙", "丁"]) == [[0, 1], [1, 0]]
+        else:
+            assert await client.embed("乙") == pytest.approx([0.6, 0.8])
 
 
 @pytest.mark.parametrize(

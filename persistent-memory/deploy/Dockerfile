@@ -8,7 +8,17 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 COPY alembic.ini ./
 COPY migrations ./migrations
-RUN pip install --no-cache-dir .
+ARG MEMORY_CONTEXT_TOKEN_ENCODING=""
+ENV TIKTOKEN_CACHE_DIR=/app/tokenizer-cache
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    if [ -n "$MEMORY_CONTEXT_TOKEN_ENCODING" ]; then \
+      pip install --timeout 60 '.[tokenizer,otel]' && \
+      python -c 'import os; from memory_system.retrieval import build_token_counter; build_token_counter(os.environ["MEMORY_CONTEXT_TOKEN_ENCODING"])' && \
+      chmod -R a+rX "$TIKTOKEN_CACHE_DIR"; \
+    else \
+      pip install --timeout 60 '.[otel]'; \
+    fi
+ENV MEMORY_CONTEXT_TOKEN_ENCODING=${MEMORY_CONTEXT_TOKEN_ENCODING}
 
 USER 65532:65532
 EXPOSE 8080

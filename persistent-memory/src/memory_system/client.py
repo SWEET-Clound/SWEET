@@ -12,15 +12,19 @@ from memory_system.models import (
     AuditEntry,
     BackgroundConsolidationConfirmation,
     BackgroundConsolidationConsent,
+    BackgroundConsolidationDraftEdit,
     BackgroundConsolidationDraftPage,
     CandidateDecisionAudit,
     CommandReceipt,
     CommandRequest,
     ConsolidationRequest,
     DeletionStatus,
+    EpisodeLookupRequest,
     EventRequest,
     MemoryCandidate,
+    MemoryConflictAssessment,
     MemoryContext,
+    MemoryContextItem,
     MemoryLayer,
     MemoryReviewReceipt,
     MemoryReviewRequest,
@@ -44,9 +48,10 @@ class MemoryClient:
 
     def record_event(self, event: EventRequest, idempotency_key: str) -> RecordReceipt:
         response = self.http.post(
-            "/v1/memory/events",
+            "/v1/memory/events:prohibited" if event.prohibit_memory else "/v1/memory/events",
             json=event.model_dump(mode="json"),
             headers={"Idempotency-Key": idempotency_key},
+            follow_redirects=False if event.prohibit_memory else self.http.follow_redirects,
         )
         return RecordReceipt.model_validate(response.raise_for_status().json())
 
@@ -87,6 +92,11 @@ class MemoryClient:
         response = self.http.post("/v1/memory/context:build", json=request.model_dump(mode="json"))
         return MemoryContext.model_validate(response.raise_for_status().json())
 
+    def lookup_episodes(self, query: str, *, limit: int = 5) -> list[MemoryContextItem]:
+        request = EpisodeLookupRequest(query=query, limit=limit)
+        response = self.http.post("/v1/memory/episodes:lookup", json=request.model_dump(mode="json"))
+        return [MemoryContextItem.model_validate(item) for item in response.raise_for_status().json()]
+
     def discover_consolidation_threads(self) -> list[str]:
         response = self.http.get("/v1/memory/consolidations/threads")
         return response.raise_for_status().json()
@@ -108,6 +118,14 @@ class MemoryClient:
 
     def dismiss_background_consolidation_drafts(self, source_digest: str) -> None:
         self.http.delete(f"{_BACKGROUND_CONSOLIDATION}/{source_digest}").raise_for_status()
+
+    def edit_background_consolidation_draft(
+        self, source_digest: str, edit: BackgroundConsolidationDraftEdit,
+    ) -> MemoryCandidate:
+        response = self.http.patch(
+            f"{_BACKGROUND_CONSOLIDATION}/{source_digest}", json=edit.model_dump(mode="json")
+        )
+        return MemoryCandidate.model_validate(response.raise_for_status().json())
 
     def confirm_background_consolidation(
         self, source_digest: str, confirmation: BackgroundConsolidationConfirmation,
@@ -193,6 +211,10 @@ class MemoryClient:
             CandidateDecisionAudit.model_validate(item)
             for item in response.raise_for_status().json()
         ]
+
+    def assess_memory_conflict(self, memory_id: str, other_id: str) -> MemoryConflictAssessment:
+        response = self.http.post(f"/v1/memory/items/{UUID(memory_id)}/conflicts/{UUID(other_id)}:assess")
+        return MemoryConflictAssessment.model_validate(response.raise_for_status().json())
 
     def resolve_memory_conflict_as_coexisting(self, memory_id: str, other_id: str) -> None:
         self.http.put(

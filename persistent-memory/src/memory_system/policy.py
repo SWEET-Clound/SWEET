@@ -6,13 +6,15 @@ from unicodedata import normalize
 from memory_system.models import EventSource, InteractionEvent, MemoryCandidate, MemoryLayer
 
 _OPT_OUT = re.compile(
-    r"^\s*(?:请|麻烦)?\s*(?:你)?\s*(?:不要|别|勿|不用|无需)\s*"
+    r"^\s*(?:(?:这(?:条(?:消息|内容)?|段(?:话|内容)?|件事|次对话)|以下(?:内容|消息))\s*[,：:]?\s*)?"
+    r"(?:请|麻烦)?\s*(?:你)?\s*(?:不要|别|勿|不用|无需)\s*"
     r"(?:(?:再|继续)\s*)?(?:记住|记录|保存)"
 )
 _ENGLISH_OPT_OUT = re.compile(
     r"^\s*(?:please\s+)?(?:do\s+not|don['’]t|never)\s+"
-    r"(?:remember\s+(?:this|that|it)\b"
-    r"|(?:save|store|record)\s+(?:this|that|it)\s+(?:in|to)\s+memory\b)",
+    r"(?:remember\s+(?:this|that|it|the\s+following)\b"
+    r"|(?:save|store|record)\s+(?:this|that|it|the\s+following(?:\s+(?:text|message))?)"
+    r"\s+(?:in|to)\s+memory\b)",
     re.IGNORECASE,
 )
 REMEMBER_PREFIX = re.compile(r"^\s*(?:请|麻烦)?\s*(?:你)?\s*记住\s*[：:]?\s*(?P<fact>\S.*)$")
@@ -21,7 +23,7 @@ _INVISIBLE_CHARACTERS = str.maketrans("", "", "\u200b\u200c\u200d\ufeff")
 
 
 def explicitly_opts_out(event: InteractionEvent) -> bool:
-    return is_memory_opt_out(event.source, event.content)
+    return event.prohibit_memory or is_memory_opt_out(event.source, event.content)
 
 
 def is_memory_opt_out(source: str, content: str) -> bool:
